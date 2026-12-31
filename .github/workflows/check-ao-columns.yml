@@ -1,0 +1,223 @@
+name: Round-trip RHF matrices into QCSchema v2 and compare with master
+on:
+  push:
+    branches: ['verify/ao-qcschema-770790c']
+permissions:
+  contents: read
+env:
+  OPENBLAS_NUM_THREADS: '1'
+  OMP_NUM_THREADS: '1'
+  MKL_NUM_THREADS: '1'
+  SETUPTOOLS_SCM_PRETEND_VERSION_FOR_QCENGINE: '0.50.0.dev0'
+jobs:
+  checks:
+    if: github.repository == 'star-explosion/QCEngine'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 18
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ['3.10', '3.12', '3.13']
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: 770790c0671e90361a906e6fc62641be2074dc6a
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Check exact revisions
+        run: |
+          set -eu
+          git log --format=%H -2
+          test "$(git rev-parse HEAD)" = 770790c0671e90361a906e6fc62641be2074dc6a
+          test "$(git rev-parse HEAD^)" = 7e8427d099ce8d0086bebc3a3cad80ca035cd6cc
+          git diff --stat HEAD^ HEAD
+          git diff --check HEAD^ HEAD
+          git worktree add --detach upstream HEAD^
+      - name: Install
+        run: |
+          set -eu
+          if [[ "${{ matrix.python }}" = 3.12 ]]; then
+            python -m pip install -e . qcelemental==0.51.4 numpy==2.2.6 pyscf==2.11.0 pytest
+          else
+            python -m pip install -e '.[lint]' pytest pytest-cov qcelemental==0.51.4 msgpack msgpack-numpy scipy rdkit
+            python -m pip install "git+https://github.com/MolSSI/QCEngineRecords.git@19b843bd70f8bd5c57bef33849b069b9e96ee5ba"
+          fi
+          python -m pip check
+          python -m pytest -q qcengine/programs/tests/test_qcore.py::test_reorder_ao_columns
+      - name: Compare against master
+        run: |
+          set -eu
+          cat > compare.py <<'PY'
+          import importlib.util, sys, platform, resource, tracemalloc
+          from pathlib import Path
+          from time import perf_counter
+          from statistics import median
+          import numpy as np
+          import qcelemental as qcel
+          from qcelemental.models.v2 import BasisSet
+          import qcengine.programs.qcore as qc
+          from qcengine.programs.util import ao_reordering as after
+          root=Path.cwd()
+          rel='qcengine/programs/util/ao_reordering.py'
+          assert Path(after.__file__).resolve()==root/rel
+          spec=importlib.util.spec_from_file_location('before',root/'upstream'/rel)
+          before=importlib.util.module_from_spec(spec)
+          spec.loader.exec_module(before)
+          print('ENV',sys.version,platform.machine(),np.__version__,qcel.__version__)
+          print(next(s for s in Path('/proc/cpuinfo').read_text().splitlines() if s.startswith('model name')))
+          def by_column(matrix,basis,order):
+              dest=np.zeros((len(matrix),len(matrix[0])))
+              shift=0
+              for atom in basis.atom_map:
+                  for shell in basis.center_data[atom].electron_shells:
+                      perm=order[shell.harmonic_type][shell.angular_momentum[0]]
+                      for j,k in enumerate(perm):
+                          dest[:,shift+k]=matrix[:,shift+j]
+                      shift+=len(perm)
+              return dest
+          def equal(a,b):
+              assert a.shape==b.shape and a.dtype==b.dtype and a.tobytes()==b.tobytes()
+              assert a.strides==b.strides and a.flags.writeable==b.flags.writeable
+          def shell(l,kind='spherical'):
+              return dict(angular_momentum=[l], harmonic_type=kind, exponents=[1.0], coefficients=[[1.0]])
+          rng=np.random.default_rng(879)
+          cases=0
+          for kind,sizes in [('spherical',[1,3,5,7]),('cartesian',[1,3,6,10])]:
+              for atom_map in [['A'],['A','B','A'],['B','A','A','B','A']]:
+                  basis=BasisSet(name='test',center_data={'A':{'electron_shells':[shell(l,kind) for l in (0,1,2)]},'B':{'electron_shells':[shell(l,kind) for l in (3,0)]}},atom_map=atom_map)
+                  n=basis.nbf
+                  for trial in range(4):
+                      order={kind:{l:rng.permutation(k).tolist() for l,k in enumerate(sizes)}}
+                      for r,c in [(1,n),(4,n),(n,n),(n,n+3)]:
+                          x=rng.standard_normal((r,c))
+                          x.ravel()[:4]=[-0.,np.nan,np.inf,-np.inf]
+                          arr=[x,x.astype('f'),np.asfortranarray(x),x[:,::-1],x.tolist(),np.arange(r*c).reshape(r,c)]
+                          for m in arr:
+                              check=np.asarray(m).tobytes()
+                              for func in ['reorder_column_ao_indices']+(['reorder_row_and_column_ao_indices'] if r==c else []):
+                                  a=getattr(before,func)(m,basis,order)
+                                  b=getattr(after,func)(m,basis,order)
+                                  equal(a,b)
+                                  assert np.asarray(m).tobytes()==check and not np.shares_memory(b,np.asarray(m))
+                                  cases+=1
+          print('DIFFERENTIAL',cases,'same bytes, layout, dtype and inputs')
+          def bench(label,funcs,repeat,pairs=12):
+              for fn in funcs:
+                  for _ in range(2): fn()
+              ts=[]
+              for k in range(pairs):
+                  row=[0]*len(funcs)
+                  for j in (range(len(funcs)) if k%2==0 else reversed(range(len(funcs)))):
+                      fn=funcs[j]
+                      t=perf_counter()
+                      for _ in range(repeat):fn()
+                      row[j]=(perf_counter()-t)*1e6/repeat
+                  ts.append(row)
+              print('BENCH us',label,'loops',repeat,'pairs',pairs,'medians',[round(median(x),3) for x in zip(*ts)],'paired ratio old/new',round(median(row[0]/row[-1] for row in ts),3),'wins',sum(r[-1]<r[0] for r in ts))
+              print('TIMES us',label,[[round(v,3) for v in row]for row in ts])
+          def matrix_set(fn,basis,mats,order):
+              return [fn.reorder_row_and_column_ao_indices(m,basis,order) if i in (1,2)
+                      else fn.reorder_column_ao_indices(m,basis,order) for i,m in enumerate(mats)]
+          def traced(label,fn):
+              tracemalloc.start()
+              a=fn()
+              cur,peak=tracemalloc.get_traced_memory()
+              tracemalloc.stop()
+              print('PEAK',label,'incl outputs',peak,'minus retained',peak-cur)
+          PY
+          if [[ "${{ matrix.python }}" = 3.12 ]]; then
+            cat >> compare.py <<'PY'
+          import pyscf
+          from pyscf import gto, scf
+
+
+          print('PySCF',pyscf.__version__,'RHF arrays are workloads, not Qcore outputs')
+          order=qc.QcoreHarness()._qcore_to_cca_ao_order
+          for name in ('water','benzene'):
+              atoms=[('O',(0,0,0)),('H',(0,-0.757,0.587)),('H',(0,0.757,0.587))]
+              if name=='benzene':
+                  atoms=[(s,(r*np.cos(i*np.pi/3),r*np.sin(i*np.pi/3),0.)) for s,r in [('C',1.397),('H',2.48)] for i in range(6)]
+              mol=gto.M(atom=atoms,unit='Angstrom',basis='def2-svp',cart=False,verbose=0)
+              mf=scf.RHF(mol).run()
+              assert mf.converged
+              centers={}
+              for j in range(mol.nbas):
+                  sym=mol.atom_symbol(mol.bas_atom(j))
+                  if mol.bas_atom(j)!=next(k for k in range(mol.natm) if mol.atom_symbol(k)==sym):continue
+                  row=centers.setdefault(sym,dict(electron_shells=[],ecp_potentials=None))
+                  for ctr in mol.bas_ctr_coeff(j).T:
+                      row['electron_shells'].append(dict(angular_momentum=[mol.bas_angular(j)],harmonic_type='spherical',exponents=mol.bas_exp(j).tolist(),coefficients=[ctr.tolist()]))
+              amap=[mol.atom_symbol(i) for i in range(mol.natm)]
+              basis=BasisSet(name='def2-svp',center_data=centers,atom_map=amap)
+              n=mol.nao
+              assert n==basis.nbf
+              print('MOLECULE',name,'nao',n,'shells',mol.nbas)
+              mats=[mf.mo_coeff.T.copy(),mf.make_rdm1(),mf.get_fock(),mf.mo_energy[None,:],mf.mo_occ[None,:]]
+              assert all(x.shape[-1]==n for x in mats)
+              expected=matrix_set(before,basis,mats,order)
+              fns=[before.reorder_column_ao_indices,by_column,after.reorder_column_ao_indices]
+              for f in fns:equal(expected[0],f(mats[0],basis,order))
+              for a,b in zip(expected,matrix_set(after,basis,mats,order)): equal(a,b)
+              print('EQUAL',name,'five arrays')
+              for idx in [0,3]:
+                  bench(name+('-orbital' if idx==0 else '-one-row'),[lambda f=f:f(mats[idx],basis,order)for f in fns],(50 if n<50 else 3)if idx==0 else 200)
+              sets=[lambda mod=mod:matrix_set(mod,basis,mats,order)for mod in (before,after)]
+              bench(name+'-five',sets,10 if n<50 else 1)
+              for label,fn in zip(['old','new'],sets):traced(name+'-'+label,fn)
+
+              # Independently permute inputs by reversing PySCF shell ranges.
+              # This is a round trip through exported helpers, not a Qcore run.
+              dims=mol.ao_loc_nr()
+              idx=[]
+              for j in range(mol.nbas):
+                  width=2*mol.bas_angular(j)+1
+                  for a in range(dims[j],dims[j+1],width):
+                      idx.extend(reversed(range(a,a+width)))
+              assert sorted(idx)==list(range(n)) and idx!=list(range(n))
+              # Two-axis helper transposes as well as reordering both axes.
+              source=[m.T[np.ix_(idx,idx)] if i in (1,2) else m[:,idx] for i,m in enumerate(mats)]
+              for m in source:m.flags.writeable=False
+              model=qcel.models.v2.AtomicInput(molecule=dict(symbols=amap,geometry=mol.atom_coords().tolist()),specification=dict(driver='energy',model=dict(method='hf',basis='def2-svp'),protocols=dict(wavefunction='all')))
+              def export(arrays):
+                  orb,d,f,e,occ=arrays
+                  wave=dict(basis=basis,restricted=True,scf_orbitals_a=orb,scf_density_a=d,scf_fock_a=f,scf_eigenvalues_a=e.ravel(),scf_occupations_a=occ.ravel())
+                  props=dict(return_energy=mf.e_tot,calcinfo_nbasis=n,calcinfo_nmo=n,calcinfo_natom=mol.natm)
+                  result=qcel.models.v2.AtomicResult(input_data=model,molecule=model.molecule,return_result=mf.e_tot,success=True,properties=props,wavefunction=wave,provenance=dict(creator='PySCF',version=pyscf.__version__,routine='RHF'))
+                  assert result.wavefunction.scf_orbitals_a.shape==(n,n)
+                  return result.model_dump_json()
+              reference=export(mats)
+              for mod in (before,after):
+                  data=matrix_set(mod,basis,source,order)
+                  for a,b in zip(data,mats):assert a.dtype==b.dtype and a.shape==b.shape and a.tobytes()==b.tobytes()
+                  assert export(data)==reference
+              recovered=qcel.models.v2.AtomicResult.model_validate_json(reference)
+              assert recovered.wavefunction.basis.nbf==n and recovered.wavefunction.scf_density_a.shape==(n,n)
+              print('ROUNDTRIP',name,'AO arrays recovered bytewise and v2 AtomicResult JSON equal',len(reference.encode()))
+              def convert(mod):
+                  return export(matrix_set(mod,basis,source,order))
+              bench(name+'-convert-validate-json',[lambda mod=mod:convert(mod) for mod in (before,after)],10 if n<50 else 1)
+              for mod in (before,after):assert convert(mod)==reference
+          PY
+          fi
+          python -u compare.py
+      - name: Test unmodified and candidate trees
+        if: matrix.python != '3.12' && !cancelled()
+        run: |
+          set -eu
+          rc=0
+          for d in upstream .; do
+            (cd "$d" && python -c "import qcengine;print(qcengine.__file__)" && python -m pytest -q --disable-warnings --tb=short qcengine/ > testresults.txt 2>&1) || rc=1
+            tail -22 "$d/testresults.txt"
+            grep -E 'passed|failed|error' "$d/testresults.txt" | tail -2
+          done
+          exit "$rc"
+      - name: Check project formatting
+        if: matrix.python != '3.12' && !cancelled()
+        run: |
+          set -eu
+          make format
+          git diff --exit-code HEAD -- qcengine
+          black qcengine --check

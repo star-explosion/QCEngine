@@ -7,6 +7,21 @@ import qcengine as qcng
 from qcengine.testing import checkver_and_convert, schema_versions, uusing
 
 
+def test_reorder_ao_columns():
+    from qcengine.programs.util import reorder_column_ao_indices
+
+    shell = dict(angular_momentum=[1], harmonic_type="spherical", exponents=[1.0], coefficients=[[1.0]])
+    basis = qcel.models.v2.BasisSet(name="p", center_data={"X": {"electron_shells": [shell]}}, atom_map=["X", "X"])
+    matrix = np.arange(12).reshape(2, 6)
+    # A three-cycle distinguishes moving columns to their destinations from reading them in that order.
+    order = {"spherical": {1: [2, 0, 1]}}
+
+    result = reorder_column_ao_indices(matrix, basis, order)
+
+    np.testing.assert_array_equal(result, matrix[:, [1, 2, 0, 4, 5, 3]])
+    assert result.dtype == np.float64
+
+
 @uusing("qcore")
 @pytest.mark.parametrize(
     "method, energy, gradient_norm",

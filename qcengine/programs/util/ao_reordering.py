@@ -42,16 +42,17 @@ def reorder_column_ao_indices(
     num_cols = len(matrix[0])
     num_rows = len(matrix)
     new_matrix = np.zeros([num_rows, num_cols])
-    for row_index in range(0, num_rows):
-        ao_shift = 0
-        for atom in basis.atom_map:
-            for electron_shell in basis.center_data[atom].electron_shells:
-                to_cca_indices = to_new_ao_order[electron_shell.harmonic_type][electron_shell.angular_momentum[0]]
-                for bas_index in range(0, len(to_cca_indices)):
-                    new_matrix[row_index][ao_shift + to_cca_indices[bas_index]] = matrix[row_index][
-                        ao_shift + bas_index
-                    ]
-                ao_shift += len(to_cca_indices)
+
+    columns = []
+    for atom in basis.atom_map:
+        for electron_shell in basis.center_data[atom].electron_shells:
+            to_cca_indices = to_new_ao_order[electron_shell.harmonic_type][electron_shell.angular_momentum[0]]
+            ao_shift = len(columns)
+            for index in to_cca_indices:
+                columns.append(ao_shift + index)
+
+    # Each source column has the same destination in every row.
+    new_matrix[:, columns] = np.asarray(matrix)[:, : len(columns)]
 
     return new_matrix
 
